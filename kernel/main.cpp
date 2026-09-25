@@ -17,7 +17,6 @@
 #include "include/panic.h"
 #include "include/ata.h"
 #include "include/lagfs.h"
-#include "include/wm.h"
 
 #define MULTIBOOT_MAGIC 0x2BADB002
 extern "C" void tasks_init();
@@ -156,8 +155,6 @@ extern "C" void kernel_main(uint32_t magic, multiboot_info* mboot){
     // 13: Background tasks + shell
     tasks_init();        draw_boot(13); io_delay(200);
 
-    wm_init();
-    wm_open(WIN_SHELL, "Shell");   // window 0 = main shell
     shell_init();
     vga_clear();
     vga_set_color(VGA_BLUE,VGA_LIGHT_GREY);

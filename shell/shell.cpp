@@ -38,16 +38,94 @@
 
 // ── Forward declarations ─────────────────────────────────────
 static void cmd_exec(int argc, char** argv);
+static void cmd_about(int argc, char** argv);
+static void cmd_banner(int argc, char** argv);
+static void shell_print_prompt();
 
 // ── Command registry ─────────────────────────────────────────
 #define MAX_CMDS 64
 static struct shell_cmd cmds[MAX_CMDS];
 static int ncmds = 0;
 
+static const char* shell_user = "root";
+static const char* shell_host = "lagrange";
+
 // ── History ──────────────────────────────────────────────────
 #define HIST 32
 static char hist[HIST][SHELL_CMD_MAX];
 static int  nhist = 0;
+
+#define MAX_ALIASES 16
+#define MAX_ENV 16
+struct shell_alias { char name[24]; char value[SHELL_CMD_MAX]; };
+static shell_alias aliases[MAX_ALIASES];
+static int naliases = 0;
+
+struct shell_env { char name[16]; char value[64]; };
+static shell_env envs[MAX_ENV];
+static int nenvs = 0;
+
+static void shell_set_env(const char* name, const char* value){
+    if(!name || !*name) return;
+    for(int i = 0; i < nenvs; i++){
+        if(!strcmp(envs[i].name, name)){
+            strncpy(envs[i].value, value ? value : "", 63);
+            envs[i].value[63] = 0;
+            return;
+        }
+    }
+    if(nenvs < MAX_ENV){
+        strncpy(envs[nenvs].name, name, 15);
+        envs[nenvs].name[15] = 0;
+        strncpy(envs[nenvs].value, value ? value : "", 63);
+        envs[nenvs].value[63] = 0;
+        nenvs++;
+    }
+}
+
+static bool shell_expand_alias(char* buf, int maxlen){
+    if(!buf || !*buf) return false;
+    char tmp[SHELL_CMD_MAX]; strncpy(tmp, buf, sizeof(tmp));
+    char* argvv[SHELL_ARGS_MAX];
+    int argc = str_split(tmp, ' ', argvv, SHELL_ARGS_MAX);
+    if(argc <= 0) return false;
+    for(int i = 0; i < naliases; i++){
+        if(!strcmp(argvv[0], aliases[i].name)){
+            strncpy(buf, aliases[i].value, maxlen);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void shell_set_alias(const char* name, const char* value){
+    if(!name || !*name || !value) return;
+    for(int i = 0; i < naliases; i++){
+        if(!strcmp(aliases[i].name, name)){
+            strncpy(aliases[i].value, value, SHELL_CMD_MAX - 1);
+            aliases[i].value[SHELL_CMD_MAX - 1] = 0;
+            return;
+        }
+    }
+    if(naliases < MAX_ALIASES){
+        strncpy(aliases[naliases].name, name, 23);
+        aliases[naliases].name[23] = 0;
+        strncpy(aliases[naliases].value, value, SHELL_CMD_MAX - 1);
+        aliases[naliases].value[SHELL_CMD_MAX - 1] = 0;
+        naliases++;
+    }
+}
+
+static bool shell_remove_alias(const char* name){
+    for(int i = 0; i < naliases; i++){
+        if(!strcmp(aliases[i].name, name)){
+            for(int j = i; j < naliases - 1; j++) aliases[j] = aliases[j + 1];
+            naliases--;
+            return true;
+        }
+    }
+    return false;
+}
 
 // ── Output helpers ───────────────────────────────────────────
 static void nl()  { vga_putchar('\n'); }
@@ -63,14 +141,22 @@ static void kv(const char* k, const char* v) {
 
 static void section(const char* t) {
     nl();
-    // Draw header at current row, clamped to shell area
     int r = vga_get_row();
     if (r < VGA_SHELL_TOP) r = VGA_SHELL_TOP;
-    vga_fill_rect(0,r,VGA_WIDTH,1,C_HEAD);
-    int tlen=strlen(t), off=(VGA_WIDTH-tlen)/2;
-    vga_puts_at(t,C_HEAD,off<0?0:off,r);
-    vga_set_cursor(0,r);
-    vga_putchar('\n'); nl();
+
+    int tlen = strlen(t);
+    int pad = (VGA_WIDTH - tlen) / 2;
+    if (pad < 0) pad = 0;
+
+    vga_draw_hline(0, r, VGA_WIDTH, C_DIM);
+    char line[VGA_WIDTH + 1];
+    memset(line, ' ', VGA_WIDTH);
+    line[VGA_WIDTH] = 0;
+    for (int i = 0; i < tlen && i + pad < VGA_WIDTH; i++) line[pad + i] = t[i];
+    vga_puts_at(line, C_HEAD, 0, r + 1);
+    vga_draw_hline(0, r + 2, VGA_WIDTH, C_DIM);
+    vga_set_cursor(0, r + 3);
+    nl();
 }
 
 static void fmtkb(uint32_t kb, char* b){
@@ -97,8 +183,16 @@ static void resolve(const char* in, char* out, int max){
 // SYSTEM COMMANDS
 // ═══════════════════════════════════════════════════════════════
 static void cmd_help(int argc, char** argv){
-    // help <cmd> — show detail for one command
     if(argc >= 2){
+        if(!strcmp(argv[1],"ls") || !strcmp(argv[1],"ll")){
+            nl();
+            p("  ls / ll: list directory contents\n", C_HEAD);
+            p("  Options: -a, --all   show hidden files\n", C_OUT);
+            p("  Options: -l, --long  show file sizes\n", C_OUT);
+            p("  Example: ls -la /home\n", C_DIM);
+            nl();
+            return;
+        }
         for(int i=0;i<ncmds;i++) if(!strcmp(cmds[i].name,argv[1])){
             nl();
             char b[VGA_WIDTH+1];
@@ -109,36 +203,199 @@ static void cmd_help(int argc, char** argv){
             p(b,C_OUT); nl(); nl();
             return;
         }
-        err("Unknown command — type 'help' for list"); return;
+        err("Unknown command — type 'help' for a list"); return;
     }
 
-    // Full help listing — compact original style
-    section("  LAGRANGE OS v1.2 — COMMANDS  ");
+    section("COMMANDS");
 
     struct Grp { const char* name; const char* cmds; } g[] = {
-        {"SYSTEM",  "help  clear  sysinfo  uname  ver  uptime  date  reboot  shutdown"},
-        {"FILES",   "ls  cd  pwd  mkdir  cat  write  touch  rm  rm-r  rmdir  cp  mv  stat  tree"},
-        {"DISK",    "disk  mkfs  mount  umount  sync  dls  dcat  dwrite  drm  save  load"},
-        {"MEMORY",  "mem  memmap  free  heap  memtest  hexdump"},
-        {"PROCESS", "ps  kill  top"},
-        {"TOOLS",   "edit  exec  run  action  win  echo  calc  rand  color  banner  usage"},
+        {"SYSTEM",  "help clear about sysinfo uname whoami hostname history alias unalias dashboard uptime date reboot shutdown"},
+        {"FILES",   "ls ll cd pwd mkdir cat head tail grep find touch write rm rmdir cp mv stat tree"},
+        {"DISK",    "disk mkfs mount umount sync dls dcat dwrite drm save load df"},
+        {"MEMORY",  "mem memmap free heap memtest hexdump"},
+        {"PROCESS", "ps kill top"},
+        {"TOOLS",   "edit exec run action echo calc rand color banner neofetch usage"},
     };
     for(int i=0;i<6;i++){
         char b[VGA_WIDTH+1];
-        snprintf(b,sizeof(b),"  %-10s ",g[i].name);
-        p(b,C_HEAD);
-        p(g[i].cmds,C_OUT); nl();
+        snprintf(b,sizeof(b),"  %-10s  %s",g[i].name,g[i].cmds);
+        p(b,C_HEAD); nl();
     }
     nl();
-    p("  PgUp/PgDn=scroll  TAB=complete  UP/DOWN=history  help <cmd>=detail\n",C_DIM);
+    p("  Shortcuts: PgUp/PgDn scroll  •  TAB complete  •  UP/DOWN history  •  help <cmd> for details\n",C_DIM);
+}
+
+static void cmd_about(int argc, char** argv){
+    (void)argc; (void)argv;
+    section("  ABOUT LAGRANGE OS  ");
+    kv("Name", "Lagrange OS");
+    kv("Version", "v1.2");
+    kv("Kernel", "x86 protected mode");
+    kv("Display", "VGA text mode 80x25");
+    kv("Shell", "Refined command console");
+    kv("Boot", "Tenxor multiboot loader");
+    nl();
+    p("  A small, fast, text-first operating system built for the VGA terminal.\n", C_OUT);
 }
 
 static void cmd_clear(int,char**){
     vga_clear();
     vga_set_color(VGA_BLUE,VGA_LIGHT_GREY);
-    wm_draw_chrome();
+    cmd_banner(0,nullptr);
+    p("\n  System ready\n", C_DIM);
+    shell_print_prompt();
 }
 static void cmd_cls(int a,char** v){cmd_clear(a,v);}
+
+static void cmd_whoami(int,char**){
+    p(shell_user,C_OUT); nl();
+}
+
+static void cmd_hostname(int,char**){
+    p(shell_host,C_OUT); nl();
+}
+
+static void cmd_history(int,char**){
+    if(!nhist){ p("  (no history)\n",C_DIM); return; }
+    for(int i=0;i<nhist;i++){
+        char b[96];
+        snprintf(b,sizeof(b),"  %2d  %s\n", i+1, hist[i]);
+        p(b, C_OUT);
+    }
+}
+
+static void cmd_welcome(int,char**){
+    section("WELCOME TO LAGRANGE OS");
+    p("  Quick start:\n", C_HEAD);
+    p("    help                 Show available commands\n", C_OUT);
+    p("    ls -la               List files with details\n", C_OUT);
+    p("    cd /home             Change directory\n", C_OUT);
+    p("    env                 Show environment\n", C_OUT);
+    p("    alias ll 'ls -l'     Create shortcuts\n", C_OUT);
+    p("    neofetch            Display system banner\n", C_OUT);
+    nl();
+    p("  This shell is intentionally minimal, fast, and keyboard-friendly.\n", C_DIM);
+}
+
+static void cmd_dashboard(int,char**){
+    section("SYSTEM DASHBOARD");
+    char b[96];
+    kv("User", shell_user);
+    kv("Host", shell_host);
+    kv("PWD", vfs_get_cwd());
+    snprintf(b, sizeof(b), "%u KB", (unsigned)(pmm_get_total_memory() - pmm_get_used_memory()));
+    kv("Free RAM", b);
+    snprintf(b, sizeof(b), "%u", (unsigned)sched_count());
+    kv("Tasks", b);
+    kv("Disk", lagfs_mounted() ? "LagFS mounted" : "No FS mounted");
+    kv("Mode", "VGA text terminal");
+    nl();
+    p("  Summary: lightweight, keyboard-first, and ready for work.\n", C_OK);
+}
+
+static void cmd_logout(int,char**){
+    p("\n  Shell session ending...\n", C_WARN);
+    p("  Kernel remains active; use Ctrl+C to continue working.\n", C_DIM);
+}
+
+static void cmd_quit(int,char**){
+    cmd_logout(0, nullptr);
+}
+
+static void cmd_env(int,char**){
+    p("  USER=", C_OUT); p(shell_user, C_OUT); nl();
+    p("  HOST=", C_OUT); p(shell_host, C_OUT); nl();
+    p("  PWD=", C_OUT); p(vfs_get_cwd(), C_OUT); nl();
+    for(int i = 0; i < nenvs; i++){
+        char b[96]; snprintf(b, sizeof(b), "  %s=%s\n", envs[i].name, envs[i].value);
+        p(b, C_DIM);
+    }
+}
+
+static void cmd_export(int argc, char** argv){
+    if(argc < 3){ err("Usage: export NAME=value"); return; }
+    char key[16], val[64];
+    strncpy(key, argv[1], 15); key[15] = 0;
+    char* eq = strchr(key, '=');
+    if(eq){ *eq = 0; }
+    if(strchr(argv[1], '=')){
+        char tmp[SHELL_CMD_MAX]; strncpy(tmp, argv[1], sizeof(tmp) - 1);
+        tmp[sizeof(tmp)-1] = 0;
+        char* e = strchr(tmp, '=');
+        if(e){ *e = 0; strncpy(key, tmp, 15); key[15] = 0; strncpy(val, e + 1, 63); val[63] = 0; }
+        else { key[0] = 0; }
+    } else {
+        strncpy(val, argv[2], 63); val[63] = 0;
+    }
+    if(!key[0]){ err("Invalid export syntax"); return; }
+    shell_set_env(key, val);
+    char b[96]; snprintf(b, sizeof(b), "  exported %s=%s\n", key, val);
+    p(b, C_OK);
+}
+
+static void cmd_alias(int argc, char** argv){
+    if(argc < 2){
+        if(!naliases){ p("  (no aliases)\n", C_DIM); return; }
+        for(int i = 0; i < naliases; i++){
+            char b[96]; snprintf(b, sizeof(b), "  %s = %s\n", aliases[i].name, aliases[i].value);
+            p(b, C_OUT);
+        }
+        return;
+    }
+    if(!strcmp(argv[1], "-h") || !strcmp(argv[1], "--help")){
+        p("  Usage: alias [name value]\n", C_OUT);
+        p("  Example: alias ll 'ls -l'\n", C_DIM);
+        return;
+    }
+    if(argc < 3){
+        // list named alias if it exists
+        for(int i = 0; i < naliases; i++){
+            if(!strcmp(aliases[i].name, argv[1])){
+                char b[96]; snprintf(b, sizeof(b), "  %s = %s\n", aliases[i].name, aliases[i].value);
+                p(b, C_OUT);
+                return;
+            }
+        }
+        err("Alias not found");
+        return;
+    }
+
+    char value[SHELL_CMD_MAX] = {0};
+    for(int i = 2; i < argc; i++){
+        if(i > 2) strncat(value, " ", sizeof(value) - strlen(value) - 1);
+        strncat(value, argv[i], sizeof(value) - strlen(value) - 1);
+    }
+    shell_set_alias(argv[1], value);
+    char b[96]; snprintf(b, sizeof(b), "  alias %s = %s\n", argv[1], value);
+    p(b, C_OK);
+}
+
+static void cmd_unalias(int argc, char** argv){
+    if(argc < 2){ err("Usage: unalias <name>"); return; }
+    if(shell_remove_alias(argv[1])){
+        char b[96]; snprintf(b, sizeof(b), "  removed alias %s\n", argv[1]);
+        p(b, C_OK);
+    } else {
+        err("Alias not found");
+    }
+}
+
+static void cmd_neofetch(int,char**){
+    section("  NEOFETCH  ");
+    kv("User", shell_user);
+    kv("Host", shell_host);
+    kv("OS", "Lagrange OS v1.2");
+    kv("Kernel", "x86 protected mode");
+    kv("Display", "VGA text 80x25");
+    kv("Shell", "LagShell");
+    kv("Uptime", "n/a");
+    nl();
+    p("  \xDA\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xBF\n", C_HEAD);
+    p("  \xB3 Lagrange OS  v1.2     \xB3\n", C_HEAD);
+    p("  \xB3 Text terminal shell  \xB3\n", C_HEAD);
+    p("  \xB3 Linux-like UI       \xB3\n", C_HEAD);
+    p("  \xC0\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xC4\xD9\n", C_HEAD);
+}
 
 static void cmd_reboot(int,char**){
     p("\n  Syncing and rebooting...\n",C_WARN);
@@ -209,25 +466,54 @@ static void cmd_date(int,char**){
 // FILESYSTEM COMMANDS
 // ═══════════════════════════════════════════════════════════════
 static void cmd_ls(int argc,char** argv){
+    if(argc > 1 && (!strcmp(argv[1],"--help") || !strcmp(argv[1],"-h"))) {
+        p("  Usage: ls [-la] [path]\n",C_OUT);
+        p("  -a, --all   show hidden files\n",C_DIM);
+        p("  -l, --long  show sizes and details\n",C_DIM);
+        return;
+    }
+
+    bool show_all = false;
+    bool long_fmt = false;
+    const char* target = nullptr;
+
+    for(int i=1;i<argc;i++){
+        if(!strcmp(argv[i],"-a") || !strcmp(argv[i],"--all")) show_all = true;
+        else if(!strcmp(argv[i],"-l") || !strcmp(argv[i],"--long")) long_fmt = true;
+        else if(!strcmp(argv[i],"-al") || !strcmp(argv[i],"-la") || !strcmp(argv[i],"-A")) { show_all = true; long_fmt = true; }
+        else if(argv[i][0] != '-') target = argv[i];
+    }
+
     char path[VFS_MAX_PATH];
-    resolve(argc>1?argv[1]:nullptr,path,VFS_MAX_PATH);
+    resolve(target ? target : nullptr, path, VFS_MAX_PATH);
     vfs_node* dir=vfs_find(path);
     if(!dir){err("Path not found");return;}
     if(dir->type!=VFS_DIRECTORY){err("Not a directory");return;}
     nl();
     char hdr[80]; snprintf(hdr,sizeof(hdr),"  %s",path);
     p(hdr,C_HEAD); nl();
+
     vfs_node* ch=dir->children; int nf=0,nd=0;
     while(ch){
-        char b[80];
+        if(!show_all && ch->name[0]=='.'){ ch=ch->next; continue; }
+
+        char b[96];
         if(ch->type==VFS_DIRECTORY){
-            snprintf(b,sizeof(b),"  %-30s <DIR>\n",ch->name);
+            if(long_fmt){
+                snprintf(b,sizeof(b),"  %-28s  <DIR>\n",ch->name);
+            } else {
+                snprintf(b,sizeof(b),"  %-28s\n",ch->name);
+            }
             p(b,C_HI); nd++;
         } else {
             char sz[16];
             if(ch->size<1024) snprintf(sz,sizeof(sz),"%u B",(unsigned)ch->size);
             else snprintf(sz,sizeof(sz),"%u KB",(unsigned)(ch->size/1024+1));
-            snprintf(b,sizeof(b),"  %-30s %s\n",ch->name,sz);
+            if(long_fmt){
+                snprintf(b,sizeof(b),"  %-28s  %s\n",ch->name,sz);
+            } else {
+                snprintf(b,sizeof(b),"  %-28s\n",ch->name);
+            }
             p(b,C_OUT); nf++;
         }
         ch=ch->next;
@@ -257,6 +543,22 @@ static void cmd_cd(int argc,char** argv){
 
 static void cmd_pwd(int,char**){p(vfs_get_cwd(),C_OUT);nl();}
 
+static void cmd_df(int,char**){
+    section("  FILESYSTEM  ");
+    if(!lagfs_mounted()){
+        p("  No mounted LagFS filesystem\n", C_DIM);
+        return;
+    }
+    char b[80];
+    snprintf(b,sizeof(b),"  Label: %s\n", lagfs_label());
+    p(b,C_OUT);
+    snprintf(b,sizeof(b),"  Free blocks: %u\n", (unsigned)lagfs_free_blocks());
+    p(b,C_OK);
+    snprintf(b,sizeof(b),"  Mount: %s\n", vfs_get_cwd());
+    p(b,C_DIM);
+    nl();
+}
+
 static void cmd_mkdir(int argc,char** argv){
     if(argc<2){err("Usage: mkdir <name>");return;}
     char path[VFS_MAX_PATH]; resolve(argv[1],path,VFS_MAX_PATH);
@@ -277,6 +579,99 @@ static void cmd_cat(int argc,char** argv){
         if(f->data[f->size-1]!='\n')nl();
     } else p("  (empty)\n",C_DIM);
     nl();
+}
+
+static void cmd_head(int argc,char** argv){
+    if(argc < 2){ err("Usage: head [-n N] <file>"); return; }
+    int count = 10;
+    const char* file = argv[1];
+    if(argc >= 3 && !strcmp(argv[1], "-n")){
+        count = atoi(argv[2]);
+        file = argc > 3 ? argv[3] : nullptr;
+    }
+    if(!file){ err("Usage: head [-n N] <file>"); return; }
+    if(count <= 0) count = 10;
+    char path[VFS_MAX_PATH]; resolve(file, path, VFS_MAX_PATH);
+    vfs_node* f = vfs_find(path);
+    if(!f || f->type != VFS_FILE){ err("File not found"); return; }
+    if(!f->data || !f->size){ p("  (empty)\n", C_DIM); return; }
+    int lines = 0;
+    for(uint32_t i = 0; i < f->size && lines < count; i++){
+        vga_putchar((char)f->data[i]);
+        if(f->data[i] == '\n') lines++;
+    }
+    if(f->size > 0 && f->data[f->size-1] != '\n') nl();
+}
+
+static void cmd_tail(int argc,char** argv){
+    if(argc < 2){ err("Usage: tail [-n N] <file>"); return; }
+    int count = 10;
+    const char* file = argv[1];
+    if(argc >= 3 && !strcmp(argv[1], "-n")){
+        count = atoi(argv[2]);
+        file = argc > 3 ? argv[3] : nullptr;
+    }
+    if(!file){ err("Usage: tail [-n N] <file>"); return; }
+    if(count <= 0) count = 10;
+    char path[VFS_MAX_PATH]; resolve(file, path, VFS_MAX_PATH);
+    vfs_node* f = vfs_find(path);
+    if(!f || f->type != VFS_FILE){ err("File not found"); return; }
+    if(!f->data || !f->size){ p("  (empty)\n", C_DIM); return; }
+    int line_count = 0;
+    for(uint32_t i = 0; i < f->size; i++) if(f->data[i] == '\n') line_count++;
+    uint32_t start = 0;
+    if(line_count > count){
+        uint32_t target = count;
+        for(uint32_t i = 0; i < f->size && target > 0; i++){
+            if(f->data[i] == '\n') target--;
+            if(target == 0) start = i + 1;
+        }
+    }
+    for(uint32_t i = start; i < f->size; i++) vga_putchar((char)f->data[i]);
+    if(f->size > 0 && f->data[f->size-1] != '\n') nl();
+}
+
+static void cmd_grep(int argc,char** argv){
+    if(argc < 3){ err("Usage: grep <pattern> <file>"); return; }
+    char path[VFS_MAX_PATH]; resolve(argv[2], path, VFS_MAX_PATH);
+    vfs_node* f = vfs_find(path);
+    if(!f || f->type != VFS_FILE){ err("File not found"); return; }
+    if(!f->data || !f->size){ p("  (no matches)\n", C_DIM); return; }
+    int matches = 0;
+    char* cur = (char*)f->data;
+    char* line = cur;
+    while(line && *line){
+        char* end = line;
+        while(*end && *end != '\n') end++;
+        if(*end == '\n') { *end = 0; }
+        if(strstr(line, argv[1])){
+            p("  ", C_OUT); p(line, C_OUT); nl(); matches++;
+        }
+        if(*end == '\n') { *end = '\n'; end++; }
+        line = end;
+        if(!*line) break;
+    }
+    if(!matches) p("  (no matches)\n", C_DIM);
+}
+
+static void cmd_find(int argc,char** argv){
+    if(argc < 2){ err("Usage: find <path> [pattern]"); return; }
+    char path[VFS_MAX_PATH]; resolve(argv[1], path, VFS_MAX_PATH);
+    vfs_node* dir = vfs_find(path);
+    if(!dir || dir->type != VFS_DIRECTORY){ err("Directory not found"); return; }
+    const char* pat = argc > 2 ? argv[2] : "";
+    vfs_node* ch = dir->children;
+    bool found = false;
+    while(ch){
+        if(!pat[0] || strstr(ch->name, pat)){
+            char b[96];
+            snprintf(b, sizeof(b), "  %s%s\n", ch->type == VFS_DIRECTORY ? "/" : "", ch->name);
+            p(b, ch->type == VFS_DIRECTORY ? C_HI : C_OUT);
+            found = true;
+        }
+        ch = ch->next;
+    }
+    if(!found) p("  (nothing found)\n", C_DIM);
 }
 
 static void cmd_write(int argc,char** argv){
@@ -592,7 +987,8 @@ static void cmd_dls(int argc,char** argv){
             else{snprintf(b,sizeof(b),"  %-28s %u B\n",names[i],(unsigned)st.size);p(b,C_OUT);}
         }
     }
-    if(!n)p("  (empty)\n",C_DIM); nl();
+    if(!n){ p("  (empty)\n",C_DIM); }
+    nl();
 }
 
 static void cmd_dcat(int argc,char** argv){
@@ -723,7 +1119,18 @@ static void cmd_proc(int,char**){
 }
 
 static void cmd_echo(int argc,char** argv){
-    for(int i=1;i<argc;i++){if(i>1)vga_putchar(' ');p(argv[i],C_OUT);}nl();
+    for(int i=1;i<argc;i++){
+        if(i>1) vga_putchar(' ');
+        char out[128];
+        strncpy(out, argv[i], sizeof(out)-1);
+        out[sizeof(out)-1] = 0;
+        if(!strcmp(argv[i], "$USER")) strcpy(out, shell_user);
+        else if(!strcmp(argv[i], "$HOST")) strcpy(out, shell_host);
+        else if(!strcmp(argv[i], "$PWD")) strcpy(out, vfs_get_cwd());
+        else if(!strcmp(argv[i], "$HOME")) strcpy(out, "/home");
+        p(out, C_OUT);
+    }
+    nl();
 }
 
 static void cmd_calc(int argc,char** argv){
@@ -763,12 +1170,16 @@ static void cmd_color(int argc,char** argv){
 
 static void cmd_banner(int,char**){
     nl();
-    p("  LL       AAAA   GGG   RRRR   AAAA   NNN NN   GGG  EEEE\n",C_HEAD);
-    p("  LL      AA  AA GG     RR RR AA  AA  NNNNNN GG     EE\n",  C_HEAD);
-    p("  LL      AAAAAA GG GG  RRRR  AAAAAA  NN NNN GG GG  EEE\n", C_HEAD);
-    p("  LLLLLL  AA  AA  GGG   RR RR AA  AA  NN  NN  GGG   EEEE\n",C_HEAD);
+    p("      _            _             ___    ___   ___\n", C_HEAD);
+    p("     | |          | |           / _ \\  / _ \\ / _ \\\n", C_HEAD);
+    p("     | | ___ _   _| | ___  _ __ | | | || | | || | | |\n", C_HEAD);
+    p("     | |/ _ \\ | | | |/ _ \\| '_ \\| | | || | | || | | |\n", C_HEAD);
+    p("     | |  __/ |_| | | (_) | | | | |_| || |_| || |_| |\n", C_HEAD);
+    p("     |_|\\___|\\__,_|_|\\___/|_| |_|\\___/  \\___/  \\___/\n", C_HEAD);
     nl();
-    p("      Lagrange OS v1.2  |  Tenxor Bootloader  |  i386\n",C_DIM);
+    p("                    Lagrange OS v1.2\n", C_OUT);
+    p("                    VGA text terminal • i386\n", C_DIM);
+    p("                    root@lagrange • type 'help' for commands\n", C_DIM);
     nl();
 }
 
@@ -777,7 +1188,12 @@ static void cmd_banner(int,char**){
 // ═══════════════════════════════════════════════════════════════
 static void shell_print_prompt(){
     nl();
-    p("lagrange",C_USR); p(":",C_DIR); p(vfs_get_cwd(),C_DIR); p(" # ",C_USR);
+    p(shell_user, C_USR);
+    p("@", C_DIM);
+    p(shell_host, C_HI);
+    p(":", C_DIM);
+    p(vfs_get_cwd(), C_OUT);
+    p("# ", C_USR);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -984,64 +1400,45 @@ static void cmd_action(int argc, char** argv){
 
 
 static void cmd_win(int argc, char** argv){
-    if(argc < 2){
-        // List open windows
-        nl();
-        vga_fill_rect(0,vga_get_row(),VGA_WIDTH,1,C_HEAD);
-        p("  WINDOWS  ",C_HEAD); nl(); nl();
-        for(int i=0;i<4;i++){
-            win_state* w=wm_get(i);
-            if(!w||!w->active) continue;
-            char b[80];
-            const char* types[]={"SHELL","EDITOR","TASKS"};
-            snprintf(b,sizeof(b),"  [%d] %-8s %s%s\n",
-                i+1, types[w->type], w->title,
-                i==wm_focused()?" <- active":"");
-            p(b, i==wm_focused()?C_OK:C_OUT);
-        }
-        nl();
-        p("  Alt+Tab=cycle  Alt+1-4=jump  Ctrl+W=close\n",C_DIM);
-        return;
-    }
-    if(!strcmp(argv[1],"new")||!strcmp(argv[1],"shell")){
-        int nw=wm_open(WIN_SHELL,"Shell");
-        if(nw<0){err("Max windows open (4)");return;}
-        wm_save_current();
-        wm_focus(nw);
-        // New shell window starts fresh
-        vga_fill_rect(0,1,VGA_WIDTH,22,vga_attr(VGA_BLUE,VGA_LIGHT_GREY));
-        vga_set_cursor(0,1);
-        ok("Opened shell window"); return;
-    }
-    if(!strcmp(argv[1],"close")||!strcmp(argv[1],"c")){
-        int cur=wm_focused();
-        if(cur==0&&wm_count()<=1){err("Cannot close last window");return;}
-        wm_close(cur);
-        wm_draw_chrome(); ok("Window closed"); return;
-    }
-    // win N - switch to window N
-    int n=atoi(argv[1])-1;
-    win_state* w=wm_get(n);
-    if(!w||!w->active){err("Invalid window number");return;}
-    wm_save_current();
-    wm_focus(n);
-    wm_draw_chrome(); return;
+    (void)argc;
+    (void)argv;
+    nl();
+    p("  VGA text mode only — window manager disabled.\n", C_DIM);
+    return;
 }
 
 static void register_all(){
     // System
-    shell_register_cmd("help",    "List commands",           "help [cmd]",        cmd_help);
-    shell_register_cmd("clear",   "Clear screen",            "clear",             cmd_clear);
-    shell_register_cmd("cls",     "Clear screen",            "cls",               cmd_cls);
-    shell_register_cmd("sysinfo", "System information",      "sysinfo",           cmd_sysinfo);
-    shell_register_cmd("uname",   "OS name",                 "uname [-a]",        cmd_uname);
-    shell_register_cmd("ver",     "Version string",          "ver",               cmd_ver);
-    shell_register_cmd("uptime",  "System uptime",           "uptime",            cmd_uptime);
-    shell_register_cmd("date",    "Date and time",           "date",              cmd_date);
-    shell_register_cmd("reboot",  "Restart system",          "reboot",            cmd_reboot);
-    shell_register_cmd("shutdown","Power off",               "shutdown",          cmd_shutdown);
+    shell_register_cmd("help",     "List commands",           "help [cmd]",        cmd_help);
+    shell_register_cmd("clear",    "Clear screen",            "clear",             cmd_clear);
+    shell_register_cmd("cls",      "Clear screen",            "cls",               cmd_cls);
+    shell_register_cmd("about",    "Display system info",     "about",             cmd_about);
+    shell_register_cmd("whoami",   "Display current user",    "whoami",            cmd_whoami);
+    shell_register_cmd("hostname", "Display machine name",    "hostname",          cmd_hostname);
+    shell_register_cmd("history",  "Show command history",    "history",           cmd_history);
+    shell_register_cmd("welcome",  "Display welcome screen",  "welcome",           cmd_welcome);
+    shell_register_cmd("dashboard","System summary",          "dashboard",         cmd_dashboard);
+    shell_register_cmd("logout",   "End shell session",       "logout",            cmd_logout);
+    shell_register_cmd("quit",     "Quit current shell",      "quit",              cmd_quit);
+    shell_register_cmd("env",      "Show environment",        "env",               cmd_env);
+    shell_register_cmd("export",   "Set environment vars",    "export NAME=value", cmd_export);
+    shell_register_cmd("alias",    "Create command aliases",  "alias [name value]", cmd_alias);
+    shell_register_cmd("unalias",  "Remove command alias",    "unalias <name>",    cmd_unalias);
+    shell_register_cmd("head",     "Print first lines",       "head [-n N] <file>", cmd_head);
+    shell_register_cmd("tail",     "Print last lines",        "tail [-n N] <file>", cmd_tail);
+    shell_register_cmd("grep",     "Search text in file",     "grep <pattern> <file>", cmd_grep);
+    shell_register_cmd("find",     "Find entries in dir",     "find <path> [pattern]", cmd_find);
+    shell_register_cmd("neofetch", "Display system banner",   "neofetch",          cmd_neofetch);
+    shell_register_cmd("sysinfo",  "System information",      "sysinfo",           cmd_sysinfo);
+    shell_register_cmd("uname",    "OS name",                 "uname [-a]",        cmd_uname);
+    shell_register_cmd("ver",      "Version string",          "ver",               cmd_ver);
+    shell_register_cmd("uptime",   "System uptime",           "uptime",            cmd_uptime);
+    shell_register_cmd("date",     "Date and time",           "date",              cmd_date);
+    shell_register_cmd("reboot",   "Restart system",          "reboot",            cmd_reboot);
+    shell_register_cmd("shutdown", "Power off",               "shutdown",          cmd_shutdown);
     // Files
     shell_register_cmd("ls",     "List directory",           "ls [path]",         cmd_ls);
+    shell_register_cmd("ll",     "Long list directory",      "ll [path]",         cmd_ls);
     shell_register_cmd("dir",    "List directory",           "dir [path]",        cmd_dir);
     shell_register_cmd("cd",     "Change directory",         "cd <path>",         cmd_cd);
     shell_register_cmd("pwd",    "Working directory",        "pwd",               cmd_pwd);
@@ -1060,6 +1457,7 @@ static void register_all(){
     shell_register_cmd("tree",   "Directory tree",           "tree [path]",       cmd_tree);
     // Disk
     shell_register_cmd("disk",   "Disk/ATA status",          "disk",              cmd_disk);
+    shell_register_cmd("df",     "Filesystem usage",         "df",                cmd_df);
     shell_register_cmd("mkfs",   "Format drive LagFS",       "mkfs [drv] [lbl]",  cmd_mkfs);
     shell_register_cmd("mount",  "Mount LagFS",              "mount [drive]",     cmd_mount);
     shell_register_cmd("umount", "Unmount",                  "umount",            cmd_umount);
@@ -1113,6 +1511,11 @@ void shell_execute(const char* line){
         strncpy(hist[nhist++],buf,SHELL_CMD_MAX);
     }
 
+    if(shell_expand_alias(buf, sizeof(buf))) {
+        str_trim(buf);
+        if(!*buf) return;
+    }
+
     // Tokenise
     char tokbuf[SHELL_CMD_MAX]; strncpy(tokbuf,buf,SHELL_CMD_MAX);
     char* argv[SHELL_ARGS_MAX]; int argc=str_split(tokbuf,' ',argv,SHELL_ARGS_MAX);
@@ -1138,39 +1541,43 @@ void shell_execute(const char* line){
 // INIT & MAIN LOOP
 // ═══════════════════════════════════════════════════════════════
 void shell_init(){
-    ncmds=0; nhist=0;
+    ncmds=0; nhist=0; naliases=0; nenvs=0;
+    shell_set_env("USER", shell_user);
+    shell_set_env("HOST", shell_host);
+    shell_set_env("PWD", "/");
+    shell_set_env("HOME", "/home");
+    shell_set_alias("ll", "ls -l");
+    shell_set_alias("la", "ls -la");
+    shell_set_alias("l", "ls");
+    shell_set_alias("..", "cd ..");
     register_all();
 }
 
 void shell_run(){
     char line[SHELL_CMD_MAX];
 
-    // Full clear and title
     vga_clear();
     vga_set_color(VGA_BLUE,VGA_LIGHT_GREY);
-    wm_draw_chrome();
 
-    // Welcome banner
     cmd_banner(0,nullptr);
-    p("  Welcome to Lagrange OS v1.2  |  Tenxor Bootloader  |  i386\n",C_OK);
-    char wb[80];
-    snprintf(wb,sizeof(wb),"  Disk: %s  |  RAM: %uKB free  |  Type 'help' for commands\n",
+    p("  System ready\n", C_OK);
+    char wb[96];
+    snprintf(wb,sizeof(wb),"  Disk: %s  •  RAM: %uKB free  •  Type 'help' for commands\n",
         lagfs_mounted()?"LagFS mounted":"No disk - attach VDI for persistence",
         (unsigned)(pmm_get_total_memory()-pmm_get_used_memory()));
     p(wb,C_DIM);
-    p("  Shortcuts: Alt+Tab=windows  Tab=complete  Up/Down=history  PgUp/PgDn=scroll\n",C_DIM);
+    p("  Shortcuts: TAB=complete  •  UP/DOWN=history  •  PgUp/PgDn=scroll  •  Ctrl+C=cancel\n",C_DIM);
+    nl();
+    p("  Tip: try 'welcome', 'dashboard', 'neofetch', or 'ls -la'\n", C_DIM);
+    cmd_welcome(0,nullptr);
 
-    // MOTD
     vfs_node* motd=vfs_find("/etc/motd");
     if(motd&&motd->data&&motd->size){
         nl(); for(uint32_t i=0;i<motd->size;i++) vga_putchar((char)motd->data[i]); nl();
     }
 
     while(true){
-        wm_draw_chrome();
-        // Print prompt directly here (controls exact cursor position)
-        nl();
-        p("lagrange",C_USR); p(":",C_DIR); p(vfs_get_cwd(),C_DIR); p(" # ",C_USR);
+        shell_print_prompt();
         do_readline(line,SHELL_CMD_MAX);
         shell_execute(line);
     }

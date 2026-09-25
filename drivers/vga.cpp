@@ -11,13 +11,10 @@ static int vga_row  = 0;
 static int vga_col  = 0;
 static uint8_t vga_color_attr = 0;
 
-// Protected region constants
-// Title bar  : row 0           (never scrolled into)
-// Shell area : rows 1..21      (scrollable)
-// Task mgr   : rows 20..24     (idle task redraws; shell stops at 19)
-// Status bar : row 24          (drawn by shell, not scrolled)
-#define SCROLL_TOP    1    // first scrollable row
-#define SCROLL_BOTTOM 19   // last scrollable row (shell stops here)
+// VGA text mode is the full console, without a separate graphical chrome layer.
+// Shell output is allowed to use the entire 80x25 display.
+#define SCROLL_TOP    0
+#define SCROLL_BOTTOM 24
 
 #define VGA_CRTC_ADDR 0x3D4
 #define VGA_CRTC_DATA 0x3D5
@@ -48,10 +45,10 @@ void vga_clear_color(uint8_t attr) {
     vga_color_attr = old;
 }
 
-// Scroll only the protected shell region (rows SCROLL_TOP..SCROLL_BOTTOM)
+// Full-screen VGA text mode: scroll the console as a normal 80x25 terminal.
 static void sb_push();  // defined below in scrollback section
 void vga_scroll() {
-    sb_push();   // save top row into scrollback before it disappears
+    sb_push();
     uint16_t blank = vga_entry(' ', vga_color_attr);
     for (int r = SCROLL_TOP + 1; r <= SCROLL_BOTTOM; r++)
         for (int c = 0; c < VGA_WIDTH; c++)
